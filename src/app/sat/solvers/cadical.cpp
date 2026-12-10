@@ -18,7 +18,6 @@
 #include "app/sat/proof/lrat_connector.hpp"
 #include "cadical.hpp"
 #include "app/sat/proof/trusted/trusted_utils.hpp"
-#include "app/sat/solvers/solving_replay.hpp"
 #include "cadical/src/cadical.hpp"
 #include "cadical/src/onthefly_checking.hpp"
 #include "util/logger.hpp"
@@ -38,7 +37,7 @@
 
 Cadical::Cadical(const SolverSetup& setup)
 	: PortfolioSolverInterface(setup),
-	  solver(new CaDiCaL::Solver), terminator(*setup.logger, _replay), 
+	  solver(new CaDiCaL::Solver), terminator(*setup.logger), 
 	  learner(_setup), learnSource(_setup, [this]() {
 		  Mallob::Clause c;
 		  fetchLearnedClause(c, GenericClauseStore::ANY);
@@ -57,6 +56,10 @@ Cadical::Cadical(const SolverSetup& setup)
 	}
 
 	bool okay = solver->set("quiet", 1); assert(okay); // no messy logging output
+
+	if (setup.doIncrementalSolving && setup.isJobIncremental) {
+		solver->set("lucky", 0); // disable lucky phase checking because it's done for every increment
+	}
 
 	// In certified UNSAT mode?
 	if (setup.certifiedUnsat) {
@@ -163,8 +166,6 @@ void Cadical::diversify(int seed) {
 	assert(okay);
 
 	seedSet = true;
-	setClauseSharing(getNumOriginalDiversifications());
-	applySolverConfiguration(_setup.baseSeed);
 }
 
 void Cadical::addConfigurationSetting(Setting setting) {
@@ -224,7 +225,7 @@ SatResult Cadical::solve(size_t numAssumptions, const int* asmpt) {
 		}
 	} else {
 		// non-incremental mode: add assumptions as unit clauses
-		LOGGER(_logger, V4_VVER, "add %i assumptions as units\n", numAssumptions);
+		if (numAssumptions > 0) LOGGER(_logger, V4_VVER, "add %i assumptions as units\n", numAssumptions);
 		for (int i = 0; i < numAssumptions; i++) {
 			addLiteral(asmpt[i]);
 			addLiteral(0);
@@ -253,15 +254,13 @@ SatResult Cadical::solve(size_t numAssumptions, const int* asmpt) {
 }
 
 void Cadical::setSolverInterrupt() {
-	if (_replay.getMode() == SolvingReplay::NONE)
-		solver->terminate(); // acknowledged faster / checked more frequently by CaDiCaL
+	solver->terminate(); // acknowledged faster / checked more frequently by CaDiCaL
 	terminator.setInterrupt();
 }
 
 void Cadical::unsetSolverInterrupt() {
 	terminator.unsetInterrupt();
-	if (_replay.getMode() == SolvingReplay::NONE)
-		solver->unset_terminate();
+	solver->unset_terminate();
 }
 
 std::vector<int> Cadical::getSolution() {
@@ -338,7 +337,7 @@ void Cadical::cleanUp() {
 			// remove pipe file
 			FileUtils::rm(proofFileString + ".compress");
 		}
-		if (_setup.usePalRupFormat) {
+		if (!_lrat) {
 			// Finalize the proof fragment by moving temporary to final file
 			std::string proofFileStringOld = proofFileString + "~";
 			::rename(proofFileStringOld.c_str(), proofFileString.c_str());

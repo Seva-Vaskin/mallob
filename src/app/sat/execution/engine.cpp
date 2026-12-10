@@ -3,11 +3,12 @@
 
 #include "../sharing/sharing_manager.hpp"
 #include "app/sat/data/clause_metadata.hpp"
+#include "app/sat/data/model_string_compressor.hpp"
 #include "app/sat/data/portfolio_sequence.hpp"
 #include "app/sat/data/revision_data.hpp"
 #include "app/sat/data/theories/theory_specification.hpp"
+#include "app/sat/sharing/clause_logger.hpp"
 #include "app/sat/solvers/solver_portfolio_config.hpp"
-#include "app/sat/solvers/solving_replay.hpp"
 #include "util/logger.hpp"
 #include "util/sys/fileutils.hpp"
 #include "util/sys/thread_pool.hpp"
@@ -21,6 +22,9 @@
 #endif
 #if MALLOB_USE_KISSAT
 #include "../solvers/kissat.hpp"
+#endif
+#if MALLOB_USE_TASSAT
+#include "../solvers/tassat.hpp"
 #endif
 #include "app/sat/data/clause_histogram.hpp"
 #include "app/sat/data/definitions.hpp"
@@ -71,8 +75,6 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 	_num_active_solvers = _num_solvers;
 	int numOrigSolvers = params.numThreadsPerProcess();
 	_job_id = config.jobid;
-	
-	_block_result = _params.deterministicSolving();
 
 	// Retrieve the string defining the cycle of solver choices, one character per solver
 	// e.g. "llgc" => lingeling lingeling glucose cadical lingeling lingeling glucose ...
@@ -85,9 +87,8 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 	}
 	std::string proofDirectory;
 
-	SolverPortfolioConfig soc;
-	soc.parseFromDirsAndFiles(params.satConfigDirs(), params.satConfigFiles());
-	LOG(V3_VERB, "Parsed %i solver configuration rules\n", soc.ruleCount());
+	_spc.parseFromDirsAndFiles(params.satConfigDirs(), params.satConfigFiles());
+	LOG(V3_VERB, "Parsed %i solver configuration rules\n", _spc.ruleCount());
 
 	// Launched in some certified UNSAT mode?
     if (_params.proofOutputFile.isSet() || _params.onTheFlyChecking() || _params.palRup()) {
@@ -115,23 +116,10 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 			// Create directory for partial proofs
 			proofDirectory = params.proofDirectory() + "/proof" + config.getJobStr();
 			FileUtils::mkdir(proofDirectory);
-			if (_params.compressFormula()) {
-				LOG(V1_WARN, "[WARN] Using proof production (-proof) combined with formula compression (-cf): "
-					"Irredundant clause IDs in the produced proof will be ordered differently (by clause length). "
-					"Running a vanilla LRUP checker on the input CNF and the produced proof will fail!\n");
-			}
 			if (_params.palRup())
 				LOG(V2_INFO, "Writing PalRUP proof to %s\n", proofDirectory.c_str());
 		}
     }
-
-	// Launched for deterministic solving?
-	if (_params.deterministicSolving()) {
-		if (_params.skipClauseSharingDiagonally()) {
-			LOG(V3_VERB, "Deterministic mode: Disabling -scsd\n");
-			_params.skipClauseSharingDiagonally.set(false);
-		}
-	}
 
 	// Read options from app config
 	AppConfiguration appConfig; appConfig.deserialize(params.applicationConfiguration());
@@ -181,6 +169,7 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 	int numMrg = 0;
 	int numMini = 0;
 	int numKis = 0;
+	int numTas = 0;
 	int numPre = 0;
 
 	// Add solvers from full cycles on previous ranks
@@ -199,13 +188,18 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 		case PortfolioSequence::MERGESAT: solverToAdd = &numMrg; break;
 		case PortfolioSequence::MINISAT: solverToAdd = &numMini; break;
 		case PortfolioSequence::KISSAT: solverToAdd = &numKis; break;
+		case PortfolioSequence::TASSAT: solverToAdd = &numTas; break;
 		case PortfolioSequence::PREPROCESSOR: solverToAdd = &numPre; break;
 		}
 		*solverToAdd += numFullCycles + (i < begunCyclePos);
 	}
-	if (config.incremental && hasPseudoincrementalSolvers) {
-		LOG(V0_CRIT, "[ERROR] Non-incremental solvers are currently unsupported for incremental jobs.\n");
-		abort();
+	for (auto& item : portfolio.prefix) if (!item.incremental) hasPseudoincrementalSolvers = true;
+	// Non-incremental ("pseudo-incremental") solvers in an incremental job are replaced
+	// by a fresh solver for each new revision (see appendRevision), which needs the formula
+	// data of all revisions to be kept.
+	_has_pseudoincremental_solvers = config.incremental && hasPseudoincrementalSolvers;
+	if (_has_pseudoincremental_solvers) {
+		LOGGER(_logger, V3_VERB, "Incremental job with non-inc solvers: restarting at each rev. and disabling clause export\n");
 	}
 
 	// Solver-agnostic options each solver in the portfolio will receive
@@ -215,8 +209,6 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 	setup.jobId = config.jobid;
 	setup.baseSeed = params.seed();
 	setup.isJobIncremental = config.incremental;
-	setup.replayMode = _params.replay() == 1 ? SolvingReplay::RECORD :
-		(_params.replay() == 2 ? SolvingReplay::REPLAY : SolvingReplay::NONE);
 	setup.strictMaxLitsPerClause = params.strictClauseLengthLimit();
 	setup.strictLbdLimit = params.strictLbdLimit();
 	setup.qualityMaxLitsPerClause = params.qualityClauseLengthLimit();
@@ -231,7 +223,6 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 	setup.solverRevision = 0;
 	setup.minImportChunksPerSolver = params.minNumChunksForImportPerSolver();
 	setup.numBufferedClsGenerations = params.bufferedImportedClsGenerations();
-	setup.skipClauseSharingDiagonally = params.skipClauseSharingDiagonally();
 	setup.adaptiveImportManager = params.adaptiveImportManager();
 	setup.maxNumSolvers = config.mpisize * params.numThreadsPerProcess();
 	setup.numVars = numVars;
@@ -285,13 +276,14 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 			case PortfolioSequence::MINISAT: setup.diversificationIndex = numMini++; break;
 			case PortfolioSequence::GLUCOSE: setup.diversificationIndex = numGlu++; break;
 			case PortfolioSequence::KISSAT: setup.diversificationIndex = numKis++; break;
+			case PortfolioSequence::TASSAT: setup.diversificationIndex = numTas++; break;
 			case PortfolioSequence::PREPROCESSOR: setup.diversificationIndex = numPre++; break;
 			}
 			setup.diversificationIndex += divOffsetCycle;
 		}
 		setup.solverType = item.baseSolver;
 		setup.flavour = item.flavour;
-		setup.doIncrementalSolving = setup.isJobIncremental && item.incremental;
+		setup.doIncrementalSolving = (setup.isJobIncremental || params.enumerateModels()) && item.incremental;
 		setup.certifiedUnsat = item.outputProof && (params.proofOutputFile.isSet() || params.onTheFlyChecking() || _params.palRup());
 		setup.onTheFlyChecking = setup.certifiedUnsat && params.onTheFlyChecking();
 		setup.onTheFlyCheckModel = params.onTheFlyChecking() && params.onTheFlyCheckModel();
@@ -302,7 +294,13 @@ SatEngine::SatEngine(const Parameters& params, const SatProcessConfig& config, L
 		setup.modelCheckingLratConnector = modelCheckingLratConnector;
 		setup.avoidUnsatParticipation = (params.proofOutputFile.isSet() || params.onTheFlyChecking() || _params.palRup()) && !item.outputProof;
 		setup.exportClauses = !setup.avoidUnsatParticipation;
-		setup.solverConfig = soc;
+		if (setup.isJobIncremental && !setup.doIncrementalSolving) {
+			// A non-incremental solver adds the assumptions as permanent unit clauses,
+			// so the clauses it derives may not hold for others / for later revisions.
+			setup.exportClauses = false;
+		}
+		setup.enumerateModels = params.enumerateModels();
+		setup.solverConfig = &_spc;
 
 		_solver_interfaces.push_back(createSolver(setup));
 		cyclePos = (cyclePos+1) % portfolio.cycle.size();
@@ -348,6 +346,13 @@ std::shared_ptr<PortfolioSolverInterface> SatEngine::createSolver(const SolverSe
 		solver.reset(new Kissat(setup));
 		break;
 #endif
+#if MALLOB_USE_TASSAT
+	case 't':
+		// TaSSAT (stochastic local search, non-incremental)
+		LOGGER(_logger, V4_VVER, "S%i : TaSSAT-%i\n", setup.globalId, setup.diversificationIndex);
+		solver.reset(new TaSSAT(setup));
+		break;
+#endif
 #ifdef MALLOB_USE_MERGESAT
 	case 'm':
 	//case 'M': // no support for incremental mode as of now
@@ -389,7 +394,10 @@ void SatEngine::appendRevision(int revision, RevisionData data, bool lastRevisio
 	_revision_data.push_back(data);
 	_sharing_manager->setImportedRevision(revision);
 	_prefilter.notifyFormula(data.fLits->data(), data.fLits->size());
-	
+
+	// since we enter a new revision, output the solutions enumerated in the last one
+	writeEnumeratedSolutions();
+
 	for (size_t i = 0; i < _num_active_solvers; i++) {
 		if (revision == 0) {
 			// Initialize solver thread
@@ -417,27 +425,20 @@ void SatEngine::appendRevision(int revision, RevisionData data, bool lastRevisio
 				}
 				// Pseudo-incremental SAT solving: 
 				// Phase out old solver thread
-				_sharing_manager->stopClauseImport(i);
-				_solver_threads[i]->setTerminate();
-				_obsolete_solver_threads.push_back(std::move(_solver_threads[i]));
-				// Setup new solver and new solver thread
-				SolverSetup s = _solver_interfaces[i]->getSolverSetup();
-				s.solverRevision++;
-				_solver_interfaces[i] = createSolver(s);
-				_solver_threads[i] = std::shared_ptr<SolverThread>(new SolverThread(
-					_params, _config, _solver_interfaces[i], _revision_data[0], i
-				));
+				resetSolver(i);
 				// Load entire formula 
-				for (int importedRevision = 1; importedRevision <= revision; importedRevision++) {
+				for (int importedRevision = 0; importedRevision <= revision; importedRevision++) {
 					auto data = _revision_data[importedRevision];
 					_solver_threads[i]->appendRevision(importedRevision, data);
 				}
 				_sharing_manager->continueClauseImport(i);
 				if (_solvers_started) _solver_threads[i]->start();
+				_num_active_solvers++; // decremented in resetSolver(i)
 			}
 		}
 	}
-	_revision_data.back().fLits.reset(); // formula increment no longer needed here
+	if (!_params.enumerateModels() && !_has_pseudoincremental_solvers)
+		_revision_data.back().fLits.reset(); // formula increment no longer needed here
 	_revision = revision;
 }
 
@@ -480,15 +481,27 @@ bool SatEngine::isFullyInitialized() {
 
 int SatEngine::solveLoop() {
 	if (isCleanedUp()) return -1;
-	if (_block_result) return -1;
 
 	// perform GC in export filter whenever necessary
 	if (_sharing_manager) _sharing_manager->collectGarbageInFilter();
 
-    // Solving done?
 	bool done = false;
 	bool preprocessingResult = false;
-	for (size_t i = 0; i < std::min(_num_active_solvers, _solver_threads.size()); i++) {
+
+	// Termination condition for model enumeration when sufficiently many models have been found
+	if (!_enumerated_solutions.empty() && _nb_globally_found_models >= _params.enumerationLimit()) {
+		assert(_result.result == SAT);
+		done = true;
+	}
+	// Termination condition for model enumeration when the time limit has elapsed
+	if (!_enumerated_solutions.empty() && _time_of_first_model >= 0 &&
+		Timer::elapsedSeconds() - _time_of_first_model >= _params.enumerationTimeLimit()) {
+		assert(_result.result == SAT);
+		done = true;
+	}
+
+	// Solving done?
+	if (!done) for (size_t i = 0; i < std::min(_num_active_solvers, _solver_threads.size()); i++) {
 		if (_params.injectProofData.isSet()) {
 			// Inject solver result from the specified proof meta data
 			if (_solver_interfaces[i]->getGlobalId() == _result.winningInstanceId) {
@@ -498,17 +511,97 @@ int SatEngine::solveLoop() {
 				break;
 			}
 		} else if (_solver_threads[i]->hasFoundResult(_revision)) {
-
-			if (_params.deterministicSolving() && _solver_interfaces[i]->getGlobalId() != _winning_solver_id)
-				continue; // not the successful solver we're looking for
-
 			auto& result = _solver_threads[i]->getSatResult();
 			if (result.result > 0 && result.revision == _revision) {
-				done = true;
-				_result = std::move(result);
+
+				// only override previous result if the new one isn't an UNSAT result from an enumerating thread
+				if (result.result == SAT || !_solver_interfaces[i]->getSolverSetup().currentlyEnumerating)
+					_result = std::move(result);
 				_result.winningInstanceId = _solver_interfaces[i]->getGlobalId();
 				_result.globalStartOfSuccessEpoch = _sharing_manager->getGlobalStartOfSuccessEpoch();
+
+				if (result.result == SAT && _params.enumerateModels()) {
+					// model enumeration: try next model
+					// Reset solver thread
+					if (_solver_interfaces[i]->getSolverSetup().doIncrementalSolving) {
+						// incremental solver is *done* enumerating (since it internally loops exhaustively)
+						// Note: we don't need to lock the enumerated solutions since the solver already returned
+						auto solutions = std::move(_solver_threads[i]->extractEnumeratedSolutions());
+						size_t size = _enumerated_solutions.size();
+						_enumerated_solutions.insert(solutions.begin(), solutions.end());
+						if (_enumerated_solutions.size() > size) {
+							LOGGER(_logger, V5_DEBG, "S%i found %lu new solutions (process-locally now %lu)\n",
+								i, _enumerated_solutions.size()-size, _enumerated_solutions.size());
+						}
+						done = true; // actually report a solution
+					} else {
+						// compress model and try to insert it into unique set of models
+						auto sol = _result.copySolution();
+						auto [it, success] = _enumerated_solutions.insert(ModelStringCompressor::compress(sol));
+						if (success) {
+							// found model is new
+							LOGGER(_logger, V5_DEBG, "S%i found new solution (process-locally no. %lu)\n", i, _enumerated_solutions.size());
+							// add its blocking clause
+							for (int pos = 1; pos < sol.size(); pos++) {
+								_enumeration_blocking_clauses.push_back(-sol[pos]);
+							}
+							_enumeration_blocking_clauses.push_back(0);
+						}
+						// add unit clauses found thus far to clause set (temporarily)
+						int sizeBefore = _enumeration_blocking_clauses.size();
+						if (_params.enumerationFeedUnits() && _sharing_manager->getUnitClauseLogger()) {
+							const auto& units = _sharing_manager->getUnitClauseLogger()->beginAccessingPublishedClauses();
+							for (auto& cls : units) {
+								_enumeration_blocking_clauses.push_back(cls.back());
+								_enumeration_blocking_clauses.push_back(0);
+							}
+							LOG(V5_DEBG, "S%i feeding %i units\n", i, units.size());
+						}
+						// reset non-incremental solver with added blocking clauses (plus units)
+						resetSolver(i, &_enumeration_blocking_clauses);
+						// re-remove units, return access to published units
+						_enumeration_blocking_clauses.resize(sizeBefore);
+						if (_sharing_manager->getUnitClauseLogger())
+							_sharing_manager->getUnitClauseLogger()->endAccessingPublishedClauses();
+						// append formula revisions to solver
+						for (int importedRevision = 0; importedRevision <= _revision; importedRevision++) {
+							auto data = _revision_data[importedRevision];
+							_solver_threads[i]->appendRevision(importedRevision, data);
+						}
+						// start solver again
+						_sharing_manager->continueClauseImport(i);
+						_solver_threads[i]->start();
+						_num_active_solvers++; // decremented in resetSolver(i)
+					}
+
+				} else {
+					done = true;
+				}
 				break;
+			}
+
+		} else if (_params.enumerateModels() && _solver_interfaces[i]->getSolverSetup().doIncrementalSolving
+				&& _solver_threads[i]->getActiveRevision() == _revision) {
+			// An incremental solver thread's enumeration is still ongoing, but we want to report
+			// the models found thus far directly (also to watch limits etc.) without concluding the revision.
+
+			_solver_threads[i]->lockEnumeratedSolutions();
+			auto solutions = std::move(_solver_threads[i]->extractEnumeratedSolutions());
+			_solver_threads[i]->unlockEnumeratedSolutions();
+			size_t size = _enumerated_solutions.size();
+			_enumerated_solutions.insert(solutions.begin(), solutions.end());
+			if (_enumerated_solutions.size() > size) {
+				LOGGER(_logger, V5_DEBG, "S%i found %lu new solutions (process-locally now %lu)\n",
+					i, _enumerated_solutions.size()-size, _enumerated_solutions.size());
+				if (_result.result != SAT) {
+					// prematurely create a suitable SatResult object
+					_result.revision = _revision;
+					_result.result = SAT;
+					_result.winningInstanceId = _solver_interfaces[i]->getGlobalId();
+					_result.globalStartOfSuccessEpoch = _sharing_manager->getGlobalStartOfSuccessEpoch();
+					auto primarySol = ModelStringCompressor::decompress(*_enumerated_solutions.begin());
+					_result.setSolutionToSerialize(primarySol.data(), primarySol.size());
+				}
 			}
 		}
 		if (!preprocessingResult && _solver_threads[i]->hasPreprocessedFormula()) {
@@ -582,12 +675,6 @@ void SatEngine::digestHistoricClauses(int epochBegin, int epochEnd, std::vector<
 	_sharing_manager->digestHistoricClauses(epochBegin, epochEnd, clauseBuf);
 }
 
-void SatEngine::syncDeterministicSolvingAndCheckForLocalWinner() {
-	if (_block_result) {
-		_block_result = !_sharing_manager->syncDeterministicSolvingAndCheckForWinningSolver();
-	}
-}
-
 void SatEngine::reduceActiveThreadCount() {
 	// Reduce thread count by 10% (but at least one thread)
 	int nbThreads = (int)_num_active_solvers - (int)std::max(1UL, (size_t)std::round(0.1*_num_active_solvers));
@@ -600,25 +687,31 @@ void SatEngine::setActiveThreadCount(int nbThreads) {
 	if (nbThreadsToTerminate <= 0) return;
 	for (int termIdx = 0; termIdx < nbThreadsToTerminate; termIdx++) {
 		size_t i = _num_active_solvers-1;
-		LOGGER(_logger, V3_VERB, "Terminating %lu-th solver to reduce thread count\n", i);
-		_sharing_manager->stopClauseImport(i);
-		SolverSetup s = _solver_interfaces[i]->getSolverSetup();
-		s.solverRevision++;
-		_solver_threads[i]->setTerminate(false);
-		auto movedSolver = std::move(_solver_interfaces[i]);
-		_solver_interfaces[i] = createSolver(s);
-		auto movedThread = std::move(_solver_threads[i]);
-		_solver_threads[i] = std::shared_ptr<SolverThread>(new SolverThread(
-			_params, _config, _solver_interfaces[i], {}, i
-		));
-		_num_active_solvers--;
-		_solver_thread_cleanups.push_back(ProcessWideThreadPool::get().addTask([thread = std::move(movedThread), solver = std::move(movedSolver)]() mutable {
-			thread->cleanUpAsynchronously();
-			thread->tryJoin();
-			thread.reset();
-			solver.reset();
-		}));
+		resetSolver(i);
 	}
+}
+
+void SatEngine::resetSolver(int i, const std::vector<int>* addedLits) {
+	LOGGER(_logger, V3_VERB, "Terminating local solver %lu\n", i);
+	assert(i >= 0 && i < _solver_interfaces.size());
+	_sharing_manager->stopClauseImport(i);
+	SolverSetup s = _solver_interfaces[i]->getSolverSetup();
+	s.solverRevision++;
+	if (addedLits) s.inlineLiterals = *addedLits;
+	_solver_threads[i]->setTerminate(false);
+	auto movedSolver = std::move(_solver_interfaces[i]);
+	_solver_interfaces[i] = createSolver(s);
+	auto movedThread = std::move(_solver_threads[i]);
+	_solver_threads[i] = std::shared_ptr<SolverThread>(new SolverThread(
+		_params, _config, _solver_interfaces[i], {}, i
+	));
+	_num_active_solvers--;
+	_solver_thread_cleanups.push_back(ProcessWideThreadPool::get().addTask([thread = std::move(movedThread), solver = std::move(movedSolver)]() mutable {
+		thread->cleanUpAsynchronously();
+		thread->tryJoin();
+		thread.reset();
+		solver.reset();
+	}));
 }
 
 void SatEngine::dumpStats(bool final) {
@@ -698,6 +791,23 @@ long long SatEngine::getBestFoundObjectiveCost() const {
 	return best;
 }
 
+int SatEngine::getNbLocallyFoundModels() const {
+	return _enumerated_solutions.size();
+}
+void SatEngine::updateNbGloballyFoundModels(int rev, int nbFound) {
+	if (_revision != rev) return;
+	if (nbFound > _nb_globally_found_models) {
+		// log progress
+		if (_config.apprank == 0)
+			LOG(V5_DEBG, "nb found solutions: %i\n", nbFound);
+		else
+			LOG(V3_VERB, "nb found solutions: %i\n", nbFound);
+	}
+	_nb_globally_found_models = nbFound;
+	if (_nb_globally_found_models > 0 && _time_of_first_model < 0)
+		_time_of_first_model = Timer::elapsedSeconds();
+}
+
 void SatEngine::writeClauseEpochs() {
 	if (_params.injectProofData.isSet()) return;
 	std::string filename = _params.proofDirectory() + "/proof"
@@ -706,10 +816,30 @@ void SatEngine::writeClauseEpochs() {
 		_solver_interfaces[0]->getGlobalId(), */filename);
 }
 
+void SatEngine::writeEnumeratedSolutions() {
+	LOGGER(_logger, V4_VVER, "writing %i enumerated solutions\n", _enumerated_solutions.size());
+	if (_enumerated_solutions.empty() || !_params.solutionToFile.isSet()) return;
+
+	std::ofstream ofs(_params.solutionToFile() + ".#"
+		+ std::to_string(_config.jobid) + ".enum."
+		+ (_revision > 0 ? "rev" + std::to_string(_revision) + "." : "")
+		+ std::to_string(_config.apprank));
+	for (auto& sol : _enumerated_solutions)
+		ofs << sol << std::endl;
+
+	_enumerated_solutions.clear();
+	_enumeration_blocking_clauses.clear();
+	_nb_globally_found_models = 0;
+	_time_of_first_model = -1;
+}
+
 void SatEngine::cleanUp(bool hardTermination) {
 	double time = Timer::elapsedSeconds();
 
 	LOGGER(_logger, V4_VVER, "[engine-cleanup] enter\n");
+
+	writeEnumeratedSolutions();
+	_sharing_manager->finalize();
 
 	// Terminate any remaining running threads
 	auto& setup = _base_solver_setup;

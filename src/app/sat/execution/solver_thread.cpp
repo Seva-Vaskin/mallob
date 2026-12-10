@@ -8,10 +8,10 @@
 #include <algorithm>
 #include <set>
 
+#include "app/sat/data/model_string_compressor.hpp"
 #include "app/sat/data/revision_data.hpp"
 #include "app/sat/job/sat_constants.h"
 #include "solver_thread.hpp"
-#include "app/sat/solvers/solving_replay.hpp"
 #include "util/logger.hpp"
 #include "util/random.hpp"
 #include "util/string_utils.hpp"
@@ -181,14 +181,9 @@ void SolverThread::appendRevision(int revision, RevisionData data) {
             new SerializedFormulaParser(_logger, data.fLits, _solver.getSolverSetup().onTheFlyChecking
                 || _solver.getSolverSetup().trustedParserForced)
         );
-        if (_params.compressFormula()) {
-            _pending_formulae.back()->setCompressed();
-            LOGGER(_logger, V4_VVER, "Received compressed formula of size %i\n", data.fLits->size());
-        } else {
-            if (_solver.getSolverSetup().globalId == 0)
-                LOGGER(_logger, V4_VVER, "Received %i literals: %s\n", data.fLits->size(),
-                    StringUtils::getSummary(*data.fLits, 10).c_str());
-        }
+        if (_solver.getSolverSetup().globalId == 0)
+            LOGGER(_logger, V4_VVER, "Received %i literals: %s\n", data.fLits->size(),
+                StringUtils::getSummary(*data.fLits, 10).c_str());
         _latest_revision = revision;
         _latest_checksum = data.chksum;
         assert(_latest_revision+1 == (int)_pending_formulae.size() 
@@ -227,10 +222,11 @@ void SolverThread::diversifyAfterReading() {
     int totalSolvers = solversCount * _portfolio_size;
     int vars = _solver.getVariablesCount();
 
-    for (int var = 1; var <= vars; var++) {
+    while (_nb_diversified_vars < vars) {
+        _nb_diversified_vars++;
         float numSolversRand = _rng.randomInRange(0, totalSolvers);
         if (numSolversRand < 1) {
-            _solver.setPhase(var, numSolversRand < 0.5);
+            _solver.setPhase(_nb_diversified_vars, numSolversRand < 0.5);
         }
     }
 }
@@ -272,23 +268,52 @@ void SolverThread::runOnce() {
     //std::ofstream ofs("DBG_" + std::to_string(_solver.getGlobalId()) + "_" + std::to_string(_active_revision));
     //ofs << _dbg_lits << "\n";
     //ofs.close();
-    SatResult res;
-    if (_solver.supportsIncrementalSat()) {
-        res = performSolving ? _solver.solve(aSize, aLits) : UNKNOWN;
+    SatResult res = UNKNOWN;
+    if (_solver.getSolverSetup().enumerateModels) {
+        auto lock = _mtx_enumerated_solutions.getLock();
+        _enumerated_solutions.clear();
+    }
+    std::optional<std::vector<int>> optModel;
+    bool enumerate = _solver.getSolverSetup().enumerateModels;
+
+    if (_solver.getSolverSetup().doIncrementalSolving) {
+        while (performSolving) {
+            assert(_solver.getSolverSetup().inlineLiterals.empty());
+            auto newRes = _solver.solve(aSize, aLits);
+            if (newRes != SAT && res == SAT) {
+                // solver didn't find another model, but if found some previously:
+                // make sure to report as "SAT"
+                break;
+            }
+            res = newRes;
+            if (res != SAT || !enumerate) {
+                // we're not enumerating solutions: stop directly
+                break;
+            }
+
+            // SAT result found, but we want to enumerate more:
+            // fetch solution, add according blocking clause
+            auto solution = _solver.getOptimizer() ?
+                _solver.getOptimizer()->get_solution() : _solver.getSolution();
+            if (enumerate && !optModel) optModel = solution;
+            for (int i = 1; i < solution.size(); i++) {
+                _solver.addLiteral(-solution[i]);
+            }
+            _solver.addLiteral(0);
+
+            // store new enumerated solution
+            auto lock = _mtx_enumerated_solutions.getLock();
+            _enumerated_solutions.push_back(ModelStringCompressor::compress(solution));
+        }
     } else {
         // Add assumptions as permanent unit clauses
         for (const int* aLit = aLits; aLit != aLits+aSize; aLit++) {
             _solver.addLiteral(*aLit);
             _solver.addLiteral(0);
         }
+        // Add inline literals
+        for (int lit : _solver.getSolverSetup().inlineLiterals) _solver.addLiteral(lit);
         res = performSolving ? _solver.solve(0, nullptr) : UNKNOWN;
-    }
-
-    if (performSolving) {
-        if (_solver.getReplay().getMode() == SolvingReplay::RECORD)
-            _solver.getReplay().recordReturnFromSolve(res);
-        if (_solver.getReplay().getMode() == SolvingReplay::REPLAY)
-            res = SatResult(_solver.getReplay().replayReturnFromSolve(res));
     }
 
     // Uninterrupt solver (if it was interrupted)
@@ -310,7 +335,13 @@ void SolverThread::runOnce() {
             res = SAT;
         }
     }
-    reportResult(res, revision);
+
+    if (enumerate) {
+        auto lock = _mtx_enumerated_solutions.getLock();
+        reportResult(res, revision, optModel.value_or(std::vector<int>()));
+    } else {
+        reportResult(res, revision, std::vector<int>());
+    }
 }
 
 void SolverThread::waitWhileSolved() {
@@ -322,7 +353,7 @@ void SolverThread::waitUntil(std::function<bool()> predicate) {
     _state_cond.wait(_state_mutex, predicate);
 }
 
-void SolverThread::reportResult(int res, int revision) {
+void SolverThread::reportResult(int res, int revision, std::vector<int> solution) {
     if (_found_result_rev >= revision) return;
 
     const char* resultString = res==SAT?"SAT":"UNSAT";
@@ -346,8 +377,9 @@ void SolverThread::reportResult(int res, int revision) {
     }
 
     if (res == SAT) {
-        auto solution = _solver.getOptimizer() ?
-            _solver.getOptimizer()->get_solution() : _solver.getSolution();
+        if (solution.empty())
+            solution = _solver.getOptimizer() ?
+                _solver.getOptimizer()->get_solution() : _solver.getSolution();
         auto lrat = _solver.getSolverSetup().modelCheckingLratConnector;
         if (lrat) {
             LOGGER(_logger, V3_VERB, "Validating SAT (rev. %i) ...\n", revision);
@@ -363,8 +395,16 @@ void SolverThread::reportResult(int res, int revision) {
         _state_mutex.lock();
         _result.setSolutionToSerialize(solution.data(), solution.size());
     } else {
-        auto failed = _solver.getFailedAssumptions();
-        auto failedVec = std::vector<int>(failed.begin(), failed.end());
+        std::vector<int> failedVec;
+        const auto& setup = _solver.getSolverSetup();
+        if (setup.isJobIncremental && !setup.doIncrementalSolving) {
+            // Non-incremental solver: assumptions were added as permanent unit clauses,
+            // so the solver cannot tell which of them failed. Report all of them (a valid core).
+            failedVec = _pending_assumptions;
+        } else {
+            auto failed = _solver.getFailedAssumptions();
+            failedVec = std::vector<int>(failed.begin(), failed.end());
+        }
         if (_lrat) {
             LOGGER(_logger, V3_VERB, "Validating UNSAT (rev. %i) ...\n", revision);
             _logger.flush();
@@ -381,7 +421,6 @@ void SolverThread::reportResult(int res, int revision) {
     LOGGER(_logger, V3_VERB, "found result %s for rev. %i\n", resultString, revision);
 
     _found_result_rev = revision;
-    _solver.setFoundResult();
     _state_mutex.unlock();
 }
 

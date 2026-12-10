@@ -14,7 +14,6 @@
 #include "util/logger.hpp"
 #include "util/periodic_event.hpp"
 #include "util/robin_hood.hpp"
-#include "util/sys/bidirectional_anytime_pipe.hpp"
 #include "util/sys/bidirectional_anytime_pipe_shmem.hpp"
 #include "util/sys/threading.hpp"
 #include "util/params.hpp"
@@ -28,7 +27,6 @@
 
 class ForkedSatJob; // fwd
 class AnytimeSatClauseCommunicator;
-class BiDirectionalPipe;
 class Logger;
 struct SatSharedMemory;
 
@@ -92,6 +90,7 @@ private:
     int _last_admitted_nb_lits {0};
     int _successful_solver_id {-1};
     int _nb_incoming_lits {0};
+    int _nb_found_models {0};
     enum ClauseCollectingStage {NONE, QUERIED, RETURNED} _clause_collecting_stage {NONE};
     std::vector<int> _collected_clauses;
     tsl::robin_map<int, std::vector<int>> _filters_by_epoch;
@@ -143,7 +142,7 @@ public:
 
     void collectClauses(int maxSize);
     bool hasCollectedClauses();
-    std::vector<int> getCollectedClauses(int& successfulSolverId, int& numLits);
+    std::vector<int> getCollectedClauses(int& successfulSolverId, int& numLits, int& nbFoundModels);
     int getLastAdmittedNumLits();
     long long getBestFoundObjectiveCost() const;
 

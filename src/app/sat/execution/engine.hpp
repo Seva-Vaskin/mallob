@@ -12,6 +12,7 @@
 #include "app/sat/data/revision_data.hpp"
 #include "app/sat/data/theories/integer_rule.hpp"
 #include "app/sat/sharing/filter/clause_prefilter.hpp"
+#include "app/sat/solvers/solver_portfolio_config.hpp"
 #include "util/sys/threading.hpp"
 #include "util/logger.hpp"
 #include "../sharing/sharing_manager.hpp"
@@ -36,6 +37,7 @@ private:
 	Logger& _logger;
 	int _job_id;
 
+	SolverPortfolioConfig _spc;
 	SolverSetup _base_solver_setup;	
 	size_t _num_solvers;
 	size_t _num_active_solvers;
@@ -49,6 +51,7 @@ private:
 	std::list<std::future<void>> _solver_thread_cleanups;
 
 	std::vector<RevisionData> _revision_data;
+	bool _has_pseudoincremental_solvers {false}; // incremental job with non-incremental solver threads?
 	
 	bool _solvers_started = false;
 	volatile SolvingStates::SolvingState _state;
@@ -56,7 +59,11 @@ private:
 	JobResult _result;
 	std::atomic_bool _cleaned_up = false;
 
-	bool _block_result {false};
+	tsl::robin_set<std::string> _enumerated_solutions;
+	std::vector<int> _enumeration_blocking_clauses;
+	int _nb_globally_found_models {0};
+	float _time_of_first_model {-1};
+
 	int _winning_solver_id {-1};
 
 	std::vector<std::pair<long, int>> _objective;
@@ -94,12 +101,14 @@ public:
 	LastAdmittedStats getLastAdmittedClauseShare();
 	long long getBestFoundObjectiveCost() const;
 	void updateBestFoundObjectiveCost(long long bestFoundObjectiveCost);
+	int getNbLocallyFoundModels() const;
+	void updateNbGloballyFoundModels(int rev, int nbFound);
 
 	void setWinningSolverId(int globalId);
-	void syncDeterministicSolvingAndCheckForLocalWinner();
 
 	void reduceActiveThreadCount();
 	void setActiveThreadCount(int nbThreads);
+	void resetSolver(int i, const std::vector<int>* addedLits = nullptr);
 
     void setPaused();
     void unsetPaused();
@@ -122,5 +131,6 @@ public:
 private:
 
 	void writeClauseEpochs();
+	void writeEnumeratedSolutions();
 	std::shared_ptr<PortfolioSolverInterface> createSolver(const SolverSetup& setup);
 };

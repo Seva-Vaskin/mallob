@@ -5,7 +5,6 @@
 
 #include "app/sat/data/portfolio_sequence.hpp"
 #include "app/sat/solvers/solver_portfolio_config.hpp"
-#include "app/sat/solvers/solving_replay.hpp"
 #include "util/logger.hpp"
 
 class LratConnector; // fwd
@@ -33,6 +32,7 @@ struct SolverSetup {
 	bool isJobIncremental {false};
 	bool hasPseudoincrementalSolvers {false};
 	int solverRevision {0};
+	std::vector<int> inlineLiterals;
 
 
 	// Solver configuration and diversification
@@ -41,15 +41,15 @@ struct SolverSetup {
 	bool doIncrementalSolving {false};
 	int diversificationIndex {0};
 	PortfolioSequence::Flavour flavour {PortfolioSequence::DEFAULT};
-	SolverPortfolioConfig solverConfig;
+	SolverPortfolioConfig* solverConfig {nullptr};
 
-	SolvingReplay::Mode replayMode {SolvingReplay::NONE};
+	bool enumerateModels = false;
+	bool currentlyEnumerating = false;
 
 
 	// Clause export
 
 	bool exportClauses {true}; // exporting clauses to other solvers?
-	bool skipClauseSharingDiagonally {false};
 	// In any case, these bounds MUST be fulfilled for a clause to be exported
 	unsigned int strictMaxLitsPerClause {255};
 	unsigned int strictLbdLimit {255};

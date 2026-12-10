@@ -6,6 +6,7 @@
 #include "solver_portfolio_config.hpp"
 #include "app/sat/data/portfolio_sequence.hpp"
 #include "util/distribution.hpp"
+#include "util/logger.hpp"
 #include "util/random.hpp"
 #include "util/sys/fileutils.hpp"
 
@@ -23,8 +24,9 @@ SolverBackendType parseSolverBackendType(const std::string& name) {
     if (name == "Kissat") return SolverBackendType::KISSAT;
     if (name == "CaDiCaL") return SolverBackendType::CADICAL;
     if (name == "Lingeling") return SolverBackendType::LINGELING;
+    if (name == "TaSSAT") return SolverBackendType::TASSAT;
     throw std::runtime_error("Unknown solver backend '" + name +
-                              "' (expected one of: Kissat, CaDiCaL, Lingeling)");
+                              "' (expected one of: Kissat, CaDiCaL, Lingeling, TaSSAT)");
 }
 
 std::string toString(SolverBackendType backend) {
@@ -32,6 +34,7 @@ std::string toString(SolverBackendType backend) {
         case SolverBackendType::KISSAT: return "Kissat";
         case SolverBackendType::CADICAL: return "CaDiCaL";
         case SolverBackendType::LINGELING: return "Lingeling";
+        case SolverBackendType::TASSAT: return "TaSSAT";
         default:
             throw std::runtime_error("Unsupported solver backend type for solver override config");
     }
@@ -346,7 +349,8 @@ SettingsList SolverPortfolioConfig::getConfigurationSettings(SolverBackendType b
     SettingsList result;
     for (const auto& rule : _rules) {
         if (rule.backend != backend) continue;
-        if (!rule.selector->matches(index, flavour, index + randomSeed)) continue;
+        if (!rule.selector->matches(index, flavour, index + randomSeed))
+            continue;
         for (auto setting : rule.settings) {
             // sample from random distribution where necessary
             if (setting.val.index() == 0) { // string

@@ -17,6 +17,7 @@
 #include "scheduling/core_allocator.hpp"
 #include "util/logger.hpp"
 #include "util/params.hpp"
+#include "util/string_utils.hpp"
 #include "util/sys/subprocess.hpp"
 #include "util/sys/thread_pool.hpp"
 #include <fstream>
@@ -42,8 +43,10 @@ private:
     volatile bool _simplification_achieved {false};
 
 public:
-    ExtSatsumaCaller(const Parameters& params, const JobDescription& desc, const std::string& name, std::vector<int>&& formula) :
-        SatPreprocessActor(params, name, std::move(formula)) {
+    ExtSatsumaCaller(const Parameters& params, const JobDescription& desc, const std::string& name, const std::vector<int>* formula) :
+        SatPreprocessActor(params, name, formula) {
+
+        _proof_format = "sr";
 
         std::string basePath = TmpDir::getMachineLocalTmpDir() + "/edu.kit.iti.mallob."
             + std::to_string(Proc::getPid()) + "."
@@ -78,7 +81,8 @@ public:
         CoreAllocator::Allocation ca(1);
         std::string cmd = std::string("run-satsuma.sh ")
             + MALLOB_SUBPROC_DISPATCH_PATH + " " + _in_path + " " + _out_path + " "
-            + (_params.logDirectory.isSet() ? (_params.logDirectory() + "/satsuma.txt") : "/dev/null");
+            + (_params.logDirectory.isSet() ? (_params.logDirectory() + "/satsuma.txt") : "/dev/null")
+            + (_params.savePreprocessingProofs() ? " " + _params.proofDirectory() + "/tmp/" + _name + ".sr" : "");
         Subprocess subSatsuma(_params, cmd, false);
 
         LOG(V4_VVER, "%s Calling Satsuma: %s\n", getName(), cmd.c_str());
@@ -132,14 +136,14 @@ private:
         LOG(V4_VVER, "%s Writing p cnf %i %i\n", getName(), _orig_nb_vars, _orig_nb_cls);
 
         ofs << "p cnf " << _orig_nb_vars << " " << _orig_nb_cls << "\n";
-        for (int i = 0; i+2 < _input_cnf.size(); i++) {
-            int lit = _input_cnf[i];
+        for (int i = 0; i+2 < _input_cnf->size(); i++) {
+            int lit = _input_cnf->at(i);
             ofs << lit << (lit==0 ? "\n" : " ");
         }
         // ofs << "X";
         ofs.flush();
 
-        LOG(V4_VVER, "%s Forwarded %lu lits to Satsuma\n", getName(), _input_cnf.size()-2);
+        LOG(V4_VVER, "%s Forwarded %lu lits to Satsuma\n", getName(), _input_cnf->size()-2);
     }
 
     void readPreprocessedFormula() {
@@ -177,7 +181,7 @@ private:
         _output_cnf.push_back(nbClauses);
         ifs.close();
         _simplification_achieved = (nbVars != _orig_nb_vars || nbClauses != _orig_nb_cls
-            || _output_cnf.size() != _input_cnf.size());
+            || _output_cnf.size() != _input_cnf->size());
         LOG(V4_VVER, "%s Received %i lits from Satsuma; simplification: %s\n", getName(), outputLits,
             _simplification_achieved ? "yes" : "no");
     }

@@ -12,6 +12,7 @@
 
 #include "comm/msg_queue/message_handle.hpp"
 #include "comm/msgtags.h"
+#include "core/client_directive.hpp"
 #include "data/job_interrupt_reason.hpp"
 #include "data/job_state.h"
 #include "data/job_transfer.hpp"
@@ -109,14 +110,10 @@ SchedulingManager::SchedulingManager(Parameters& params, MPI_Comm& comm,
         [&](auto& h) {handleLeavingChild(h);});
     _subscriptions.emplace_back(MSG_NOTIFY_RESULT_OBSOLETE, 
         [&](auto& h) {handleObsoleteJobResult(h);});
-    _subscriptions.emplace_back(MSG_NOTIFY_VOLUME_UPDATE, 
-        [&](auto& h) {handleExplicitVolumeUpdate(h);});
     _subscriptions.emplace_back(MSG_OFFER_ADOPTION, 
         [&](auto& h) {handleAdoptionOffer(h);});
     _subscriptions.emplace_back(MSG_QUERY_JOB_RESULT, 
         [&](auto& h) {handleQueryForJobResult(h);});
-    _subscriptions.emplace_back(MSG_QUERY_VOLUME, 
-        [&](auto& h) {handleQueryForExplicitVolumeUpdate(h);});
     _subscriptions.emplace_back(MSG_REJECT_ONESHOT, 
         [&](auto& h) {handleRejectionOfDirectedRequest(h);});
     _subscriptions.emplace_back(MSG_REQUEST_NODE, 
@@ -139,7 +136,9 @@ SchedulingManager::SchedulingManager(Parameters& params, MPI_Comm& comm,
         [&](auto& h) {_req_matcher->handle(h);});
     _subscriptions.emplace_back(MSG_SCHED_RELEASE_FROM_WAITING, 
         [&](auto& h) {handleJobReleasedFromWaitingForReactivation(h);});
-    
+    _subscriptions.emplace_back(MSG_SEND_CLIENT_DIRECTIVE_TO_JOB_TREE_ROOT,
+        [&](auto& h) {handleClientDirectiveForJobTreeRoot(h);});
+
     // Local scheduler message handling
     auto localSchedulerCb = [&](MessageHandle& handle) {
         _reactivation_scheduler.handle(handle);
@@ -598,46 +597,6 @@ void SchedulingManager::handleJobAfterArrivedJobDescription(int jobId, int sourc
         _desc_interface.queryNextRevisionIfNeeded(job, source);
 }
 
-void SchedulingManager::handleQueryForExplicitVolumeUpdate(MessageHandle& handle) {
-
-    IntVec payload = Serializable::get<IntVec>(handle.getRecvData());
-    int jobId = payload[0];
-
-    // Unknown job? -- ignore.
-    if (!has(jobId)) return;
-
-    Job& job = get(jobId);
-    int volume = job.getVolume();
-    
-    // Volume is unknown right now? Query parent recursively. 
-    // (Answer will flood back to the entire subtree)
-    if (job.getState() == ACTIVE && volume == 0) {
-        assert(!job.getJobTree().isRoot());
-        MyMpi::isendCopy(job.getJobTree().getParentNodeRank(), MSG_QUERY_VOLUME, handle.getRecvData());
-        return;
-    }
-
-    // Send response
-    IntVec response({jobId, volume, getGlobalBalancingEpoch()});
-    LOG_ADD_DEST(V4_VVER, "Answer #%i volume query with v=%i", handle.source, jobId, volume);
-    MyMpi::isend(handle.source, MSG_NOTIFY_VOLUME_UPDATE, response);
-}
-
-void SchedulingManager::handleExplicitVolumeUpdate(MessageHandle& handle) {
-
-    IntVec recv = Serializable::get<IntVec>(handle.getRecvData());
-    int jobId = recv[0];
-    int volume = recv[1];
-    int balancingEpoch = recv[2];
-    if (!has(jobId)) {
-        LOG(V1_WARN, "[WARN] Volume update for unknown #%i\n", jobId);
-        return;
-    }
-
-    // Update volume assignment in job instance (and its children)
-    updateVolume(jobId, volume, balancingEpoch, 0);
-}
-
 void SchedulingManager::handleLeavingChild(MessageHandle& handle) {
 
     // Retrieve job
@@ -672,14 +631,17 @@ void SchedulingManager::handleJobInterruption(MessageHandle& handle) {
     int rev = vec[1];
     JobInterruptReason reason = static_cast<JobInterruptReason>(vec[2]);
 
-    if (!has(jobId) || get(jobId).getState() != ACTIVE || get(jobId).getRevision() < rev) {
-        // defer message until the job is ACTIVE in revision "rev"
+    // if we are dealing with an interruption of some revision of a (possibly) incremental job ...
+    if (handle.tag == MSG_INTERRUPT && (!has(jobId) || get(jobId).isIncremental()) &&
+            (!has(jobId) || get(jobId).getState() != ACTIVE || get(jobId).getRevision() < rev)) {
+        // ... defer the interruption message until the job is present and ACTIVE in that revision.
         _job_execution_hooks[jobId].push_back([&, h = std::move(handle)]() mutable {
             LOG(V4_VVER, "#%i post-exec hook : interrupt\n", Serializable::get<IntVec>(h.getRecvData())[0]);
             handleJobInterruption(h);
         });
         return;
     }
+    if (!has(jobId)) return;
     auto& job = get(jobId);
     if (rev >= 0 && job.getRevision() > rev) {
         LOG(V3_VERB, "#%i interrupt concerns old revision %i (rev. %i now)\n",
@@ -779,6 +741,7 @@ void SchedulingManager::handleJobResultFound(MessageHandle& handle) {
         std::vector<uint8_t> data(3*sizeof(int));
         memcpy(data.data(), dataInts.data(), 3*sizeof(int));
         handle.setReceive(std::move(data));
+        handle.tag = MSG_INTERRUPT;
         handleJobInterruption(handle);
     } else {
         IntPair idRev = Serializable::get<IntPair>(handle.getRecvData());
@@ -819,6 +782,22 @@ void SchedulingManager::handleJobReleasedFromWaitingForReactivation(MessageHandl
         // Job not present any more: Let sender know
         MyMpi::isend(handle.source, MSG_SCHED_NODE_FREED, 
             IntVec({jobId, MyMpi::rank(MPI_COMM_WORLD), index, epoch}));
+    }
+}
+
+void SchedulingManager::handleClientDirectiveForJobTreeRoot(MessageHandle& handle) {
+    ClientDirective dir = Serializable::get<ClientDirective>(handle.getRecvData());
+    if (dir.type == ClientDirective::NONE || !has(dir.jobId)) return;
+
+    Job& job = get(dir.jobId);
+    if (!job.getJobTree().isRoot()) {
+        LOG(V1_WARN, "[WARN] Non-root worker %s received client directive\n", job.toStr());
+        return;
+    }
+
+    if (dir.type == ClientDirective::SHRINK) {
+        job.applyShrinkDirective(dir.getDataAsFloat());
+        LOG(V4_VVER, "%s received shrink directive (time span %.3f)\n", job.toStr(), dir.getDataAsFloat());
     }
 }
 
@@ -915,26 +894,14 @@ void SchedulingManager::leaveJobTree(Job& job, bool notifyParent) {
 void SchedulingManager::initiateVolumeUpdate(Job& job) {
     
     int jobId = job.getId();
-    if (_params.explicitVolumeUpdates()) {
-        // Volume updates are propagated explicitly
-        if (job.getJobTree().isRoot()) {
-            // Root worker: update volume (to trigger growth if desired)
-            if (job.getVolume() > 1) updateVolume(jobId, job.getVolume(), getGlobalBalancingEpoch(), 0);
-        } else {
-            // Non-root worker: query parent for the volume of this job
-            IntVec payload({jobId});
-            MyMpi::isend(job.getJobTree().getParentNodeRank(), MSG_QUERY_VOLUME, payload);
-        }
-    } else {
-        // Volume updates are recognized by each job node independently
-        if (getGlobalBalancingEpoch() < job.getBalancingEpochOfLastCommitment()) {
-            // Balancing epoch which caused this job node is not present yet
-            return;
-        }
-        // Apply current volume
-        if (_balancer.hasVolume(jobId)) {
-            updateVolume(jobId, _balancer.getVolume(jobId), getGlobalBalancingEpoch(), 0);
-        }
+    // Volume updates are recognized by each job node independently
+    if (getGlobalBalancingEpoch() < job.getBalancingEpochOfLastCommitment()) {
+        // Balancing epoch which caused this job node is not present yet
+        return;
+    }
+    // Apply current volume
+    if (_balancer.hasVolume(jobId)) {
+        updateVolume(jobId, _balancer.getVolume(jobId), getGlobalBalancingEpoch(), 0);
     }
 }
 
@@ -1013,23 +980,16 @@ job.toStr(), volume, balancingEpoch, tree.getBalancingEpochOfLastRequests(), eve
 
 void SchedulingManager::propagateVolumeUpdate(Job& job, int volume, int balancingEpoch) {
 
-    // Prepare volume update to propagate down the job tree
-    int jobId = job.getId();
     auto& tree = job.getJobTree();
-    IntVec payload{jobId, volume, balancingEpoch};
 
     // Handle existing and potential children
-    struct ChildPosition {bool has; int rank; int index; bool left;};
+    struct ChildPosition {bool has; int index; int rank; bool left;};
     std::vector<ChildPosition> children{
         {tree.hasLeftChild(), tree.getLeftChildIndex(), tree.getLeftChildNodeRank(), true},
         {tree.hasRightChild(), tree.getRightChildIndex(), tree.getRightChildNodeRank(), false}
     };
     for (auto [has, index, rank, left] : children) {
         if (has) {
-            if (_params.explicitVolumeUpdates()) {
-                // Propagate volume update
-                MyMpi::isend(rank, MSG_NOTIFY_VOLUME_UPDATE, payload);
-            }
             if (_params.reactivationScheduling() && index >= volume) {
                 // Child leaves
                 tree.prune(rank, index);
@@ -1246,6 +1206,7 @@ void SchedulingManager::interruptJob(int jobId, int revision, bool doTerminate, 
     if (doTerminate && reckless) msgTag = MSG_NOTIFY_JOB_ABORTING;
     else if (doTerminate) msgTag = MSG_NOTIFY_JOB_TERMINATING;
     else msgTag = MSG_INTERRUPT;
+    LOG(V4_VVER, "Interrupt msg for #%i - term=%i reckl=%i\n", jobId, doTerminate?1:0, reckless?1:0);
 
     if (doTerminate && _orphaned_child_nodes.count(jobId)) {
         // We are terminating a job for which we know some orphaned child nodes:
