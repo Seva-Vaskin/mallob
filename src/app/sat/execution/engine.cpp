@@ -728,11 +728,11 @@ void SatEngine::cleanUp(bool hardTermination) {
 				if (FileUtils::exists(dir + "/out.palrup") ||
 					FileUtils::exists(dir + "/out.palrup.xz") ||
 					FileUtils::exists(dir + "/out.palrup.vg") ||
-					FileUtils::exists(dir + "/out.padrup") ||
-					FileUtils::exists(dir + "/out.padrup.xz") ||
-					FileUtils::exists(dir + "/out.padrup.vg")) continue;
+					FileUtils::exists(dir + "/out.b-palrup") ||
+					FileUtils::exists(dir + "/out.b-palrup.xz") ||
+					FileUtils::exists(dir + "/out.b-palrup.vg")) continue;
 					
-				_params.palRupDrup() ? FileUtils::create(dir + "/out.padrup") : FileUtils::create(dir + "/out.palrup");
+				_params.palRupDrup() ? FileUtils::create(dir + "/out.b-palrup") : FileUtils::create(dir + "/out.palrup");
 			}
 		}
 		LOGGER(_logger, V4_VVER, "[engine-cleanup] done - hard exit pending\n");

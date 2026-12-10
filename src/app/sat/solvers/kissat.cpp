@@ -86,7 +86,7 @@ Kissat::Kissat(const SolverSetup& setup)
             fragment_path = setup.proofDir + "/"
                             + std::to_string((int)(solverRank / sqrt)) + "/"
                             + std::to_string(solverRank) + "/"
-                            + "out.padrup";
+                            + "out.b-palrup";
             
             if (_setup.compressProofMode == SolverSetup::NONE) {
                 // No proof compression.
