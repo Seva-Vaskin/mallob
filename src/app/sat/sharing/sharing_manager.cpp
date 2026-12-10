@@ -24,12 +24,12 @@
 #include "app/sat/sharing/backlog_export_manager.hpp"
 #include "app/sat/data/clause_metadata.hpp"
 #include "app/sat/data/solver_statistics.hpp"
-#include "app/sat/sharing/buffer/deterministic_clause_synchronizer.hpp"
 #include "app/sat/sharing/clause_id_alignment.hpp"
 #include "app/sat/sharing/filter/importing_solver.hpp"
 #include "app/sat/solvers/portfolio_solver_interface.hpp"
 #include "util/logger.hpp"
 #include "util/string_utils.hpp"
+#include "util/sys/fileutils.hpp"
 #include "util/sys/timer.hpp"
 #include "util/random.hpp"
 #include "filter/in_place_clause_filtering.hpp"
@@ -68,7 +68,6 @@ SharingManager::SharingManager(
 			setup.maxEffectiveClauseLength = _params.strictClauseLengthLimit()+ClauseMetadata::numInts();
 			setup.maxLbdPartitionedSize = _params.maxLbdPartitioningSize();
 			setup.numLiterals = _params.exportVolumePerThread()*_solvers.size()*_params.numExportChunks();
-			setup.slotsForSumOfLengthAndLbd = _params.groupClausesByLengthLbdSum();
 			setup.resetLbdAtExport = resetLbdAtExport;
 			return new AdaptiveClauseStore(setup);
 		}
@@ -122,22 +121,20 @@ SharingManager::SharingManager(
 		_solvers[i]->setExtProbingLearnedClauseCallback([&](int effectiveClauseLength) {
 			return effectiveClauseLength <= _clause_store->getMaxAdmissibleEffectiveClauseLength();
 		});
-		_solvers[i]->setCallbackResultFound([&](int localId) {
-			if (_det_sync) _det_sync->notifySolverDone(localId);
-		});
 		_solver_revisions.push_back(_solvers[i]->getSolverSetup().solverRevision);
 		_solver_stats.push_back(&_solvers[i]->getSolverStatsRef());
 	}
 
-	if (_params.deterministicSolving()) {
-		_det_sync.reset(new DeterministicClauseSynchronizer(_solvers, _num_original_clauses, [&](auto call) {
-			onProduceClause(call.solverId, call.solverRevision, call.clause, call.condLits, true);
-		}));
-	}
-
 	if (_job_index == 0 && _params.clauseLog.isSet()) {
 		_clause_logger.reset(new ClauseLogger(_params.clauseLog()
-			+ ".#" + std::to_string(_solvers[0]->getSolverSetup().jobId)));
+			+ ".#" + std::to_string(_solvers[0]->getSolverSetup().jobId),
+			false, !_params.verboseClauseLogs()));
+	}
+	if ((_job_index == 0 && _params.unitClauseLog.isSet()) || (_params.enumerateModels() && _params.enumerationFeedUnits())) {
+		_unit_clause_logger.reset(new ClauseLogger(_params.unitClauseLog()
+			+ ".#" + std::to_string(_solvers[0]->getSolverSetup().jobId),
+			true, !_params.verboseClauseLogs()));
+		if (!_params.unitClauseLog.isSet() || _job_index > 0) _unit_clause_logger->disableFileOutput();
 	}
 
 	if (_params.groundTruthModel.isSet()) {
@@ -148,13 +145,7 @@ SharingManager::SharingManager(
 	}
 }
 
-void SharingManager::onProduceClause(int solverId, int solverRevision, const Clause& clause, const std::vector<int>& condLits, bool recursiveCall) {
-
-	if (!recursiveCall && _det_sync) {
-		// Deterministic solving!
-		_det_sync->insertBlocking(solverId, solverRevision, clause, condLits);
-		return;
-	}
+void SharingManager::onProduceClause(int solverId, int solverRevision, const Clause& clause, const std::vector<int>& condLits) {
 
 	if (_solver_revisions[solverId] != solverRevision) return;
 
@@ -283,15 +274,6 @@ void SharingManager::onProduceClause(int solverId, int solverRevision, const Cla
 
 std::vector<int> SharingManager::prepareSharing(int totalLiteralLimit, int& outSuccessfulSolverId, int& outNbLits) {
 
-	if (_det_sync) {
-		if (!_det_sync->areAllSolversSyncReady()) return std::vector<int>();
-		outSuccessfulSolverId = _det_sync->waitUntilSyncReadyAndReturnSolverIdWithResult();
-		LOGGER(_logger, V4_VVER, "All solvers synced\n");
-		if (outSuccessfulSolverId >= 0) {
-			LOGGER(_logger, V4_VVER, "Emit successful solver ID %i\n", outSuccessfulSolverId);
-		}
-	}
-
 	_sharing_op_ongoing = true;
 
 	// Flushing the priority clause buffer results in owning locks
@@ -322,7 +304,7 @@ std::vector<int> SharingManager::prepareSharing(int totalLiteralLimit, int& outS
 		// 1. Create reader for shared clause buffer
 		auto size = buffer.size();
 		BufferReader reader(buffer.data(), size,
-			_params.strictClauseLengthLimit()+ClauseMetadata::numInts(), false);
+			_params.strictClauseLengthLimit()+ClauseMetadata::numInts());
 		// 2. Scramble clauses within each clause length w.r.t. LBD scores
 		ClauseBufferLbdScrambler scrambler(_params, reader);
 		auto modifiedClauseBuffer = scrambler.scrambleLbdScores();
@@ -405,7 +387,6 @@ void SharingManager::digestSharingWithFilter(std::vector<int>& clauseBuf, std::v
 	for (size_t i = 0; i < _solvers.size(); i++) {
 		auto& solver = _solvers[i];
 		if (!solver || !_solver_stats[i]) continue; // solver was cleaned up
-		if (!solver->isClauseImportEnabled()) continue;
 		assert(i == solver->getLocalId());
 		importingSolvers.emplace_back(solver->getGlobalId(), solver->getLocalId(), _solver_stats[i], _id_alignment.get());
 	}
@@ -440,6 +421,9 @@ void SharingManager::digestSharingWithFilter(std::vector<int>& clauseBuf, std::v
 		}
 
 		if (_clause_logger) _clause_logger->append(clause);
+		if (_unit_clause_logger && clause.size == ClauseMetadata::numInts()+1) {
+			_unit_clause_logger->append(clause);
+		}
 
 		if (filterSizeBeingLocked != clause.size) {
 			if (filterSizeBeingLocked != -1) _clause_filter->releaseLock(filterSizeBeingLocked);
@@ -490,6 +474,7 @@ void SharingManager::digestSharingWithFilter(std::vector<int>& clauseBuf, std::v
 	_gc_pending = true;
 	_sharing_op_ongoing = false;
 	if (_clause_logger) _clause_logger->publish();
+	if (_unit_clause_logger) _unit_clause_logger->publish();
 }
 
 void SharingManager::applyFilterToBuffer(std::vector<int>& clauseBuf, std::vector<int>* filter) {
@@ -544,13 +529,6 @@ void SharingManager::setWinningSolverId(int globalId) {
 	_logger.log(V5_DEBG, "S%i is global winner\n", globalId);
 }
 
-bool SharingManager::syncDeterministicSolvingAndCheckForWinningSolver() {
-	if (!_det_sync) return false;
-
-	// Deterministic solving: resume solvers
-	return _det_sync->syncAndCheckForLocalWinner(_global_solver_id_with_result);
-}
-
 SharingStatistics SharingManager::getStatistics() {
 
 	_logger.log(V5_DEBG, "Observed non-unit LBDs: 0:%i 1:%i 2:%i len-1:%i len:%i\n", 
@@ -572,10 +550,57 @@ void SharingManager::continueClauseImport(int solverId) {
 	assert(solverId >= 0 && solverId < _solvers.size());
 	_solver_revisions[solverId] = _solvers[solverId]->getSolverSetup().solverRevision;
 	_solvers[solverId]->setExtLearnedClauseCallback(getCallback());
-	_solver_stats[solverId] = &_solvers[solverId]->getSolverStatsRef();
-	_solvers[solverId]->setCallbackResultFound([&](int localId) {
-		if (_det_sync) _det_sync->notifySolverDone(localId);
+	_solvers[solverId]->setExtProbingLearnedClauseCallback([&](int effectiveClauseLength) {
+		return effectiveClauseLength <= _clause_store->getMaxAdmissibleEffectiveClauseLength();
 	});
+	_solver_stats[solverId] = &_solvers[solverId]->getSolverStatsRef();
+}
+
+void SharingManager::finalize() {
+	if (_solvers.empty()) return;
+
+	if (_unit_clause_logger) {
+		LOG(V2_INFO, "stopping unit clause logger\n");
+		_unit_clause_logger.reset(); // stops background thread
+		int jobId = _solvers.front()->getSolverSetup().jobId;
+		std::string file = _params.unitClauseLog() + ".#" + std::to_string(jobId);
+		if (FileUtils::exists(file)) {
+			std::ifstream in(file);
+			if (!in) throw std::runtime_error("Cannot open file: " + file);
+
+			std::set<int> uniqueUnits;
+			std::string line;
+			while (std::getline(in, line)) {
+				// Strip trailing whitespace (including '\r' from Windows line endings)
+				while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))
+					line.pop_back();
+				if (line.empty()) continue;
+
+				// Find the start of the last whitespace-separated token
+				std::size_t pos = line.find_last_of(" \t");
+				std::string token = (pos == std::string::npos) ? line : line.substr(pos + 1);
+				try {
+					std::size_t used = 0;
+					int value = std::stoi(token, &used);
+					if (used == token.size())
+						uniqueUnits.insert(value);
+				} catch (const std::exception&) {
+					// Not an integer (e.g. header row); skip
+				}
+			}
+			in.close();
+
+			if (!uniqueUnits.empty()) {
+				// Output units in logging and file
+				std::string unitStr = "u ";
+				for (int unit : uniqueUnits) unitStr += std::to_string(unit) + " ";
+				LOG(V4_VVER, "#%i %s\n", jobId, unitStr.c_str());
+				std::ofstream ofs(file);
+				ofs << unitStr << std::endl;
+				LOG(V2_INFO, "#%i wrote %lu units to %s\n", jobId, uniqueUnits.size(), file.c_str());
+			}
+		}            
+	}
 }
 
 SharingManager::~SharingManager() {}

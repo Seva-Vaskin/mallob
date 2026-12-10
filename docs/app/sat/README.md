@@ -96,6 +96,7 @@ The first stage of configuration is that Mallob allows to customize the sequence
 ... -satsolver='c' # CaDiCaL only.
 ... -satsolver='kcl' # Kissat, CaDiCaL, Lingeling, Kissat, CaDiCaL, Lingeling, Kissat, ...
 ... -satsolver='k_' # Search-only (_) Kissat, i.e., no pre-/inprocessing
+... -satsolver='kkkt' # Three Kissats, then one TaSSAT (stochastic local search, only finds satisfying assignments), repeat
 ... -satsolver='k(c_)*' # One Kissat, then search-only (_) CaDiCaL. Always put brackets around the argument of '*'!
 ... -satsolver='kCLCLcl' # Capital letters indicate using truly incremental SAT solving for incremental jobs
 ... -satsolver='l+(c!){37}' # One Lingeling configured for satisfiable instances (+), then 37 proof-producing (!) CaDiCaLs, repeat
@@ -114,13 +115,17 @@ By default, the value of `-sat-config-dirs` enables a range of configuration fil
 
 #### Structure of JSON Files
 
-Each JSON file contains a list of "rules". Each rule says: for solver threads of a given BACKEND which matches a given SELECTOR, apply a given list of SETTINGS. Here is an example for such a JSON:
+Each JSON file contains a list of "rules". Each rule says: for solver threads of a given BACKEND which matches a given SELECTOR, apply a given list of SETTINGS.
+
+**Valuable examples** are located at `config/sat/base/native.json` (for cycling over a sequence of configuration options for each solver backend) and `config/sat/reduce.json` (for adding random diversification to some specific numeric options).
+
+Here is the **general structure** of such a JSON:
 
 ```json
 {
   "rules": [
     {
-      "backend": <"Kissat" | "CaDiCaL" | "Lingeling">,
+      "backend": <"Kissat" | "CaDiCaL" | "Lingeling" | "TaSSAT">,
       "selector": <selector>,
       "settings": [ 
         {"type": "set", "key": "some-option", "value": "value"}, 
@@ -164,3 +169,61 @@ A `<selector>` is one of:
 ```
 The integers in the "range" and "scatter" selectors reference the solver's global ID within its backend, e.g., 7 if it is the seventh instantiated solver thread of its backend type (e.g., "Kissat") in its distributed job.
 A setting value is either a string or a number (integer or floating point).
+
+
+## Extras
+
+### UNSAT Core Extraction
+
+In **monolithic proof production mode**, it is possible to produce an UNSAT core, i.e., a subset of the formula's clauses that is UNSAT.
+
+Use the option `-core=path/to/out.cnf`.
+
+This procedure can be iterated to successively refine the UNSAT core. **Example:**
+
+```bash
+touch out.cnf ; f=instances/r3unsat_300.cnf ; cp $f in.cnf
+for i in {1..10}; do  # do 10 times
+  rm out.cnf
+  echo -ne $(head -1 in.cnf) "=> ... "
+  scripts/run/mallob_local.sh $(config/presets/monolithic-proof) -mono=in.cnf -proof=/dev/null -core=out.cnf -q > /dev/null
+  echo "=>" $(head -1 out.cnf)
+  cp out.cnf in.cnf
+done
+```
+
+### Model Enumeration
+
+Mallob supports a limited kind of model enumeration that may prove useful and sufficient in certain use cases where not one but several models are desired.
+
+Use `-enum=1` to enable enumeration and, optionally, `-enum-time-limit=<limit-secs> -enum-limit=<limit-models>` to limit the enumeration procedure after an initial model was found.
+
+**Examples:** (set `$solpath` to a suitable path + file name)
+```bash
+# Enumerate solutions indefinitely.
+# Use incremental CaDiCaLs, each of which tightly loops to find different models, with thread-local blocking clauses only.
+scripts/run/mallob_local.sh -mono=instances/r3sat_300.cnf -enum=1 -satsolver=C -s2f=$solpath
+# Enumerate solutions for up to 10s (and stopping after 100 have been found).
+# Use non-incremental Kissats, restarting them as needed with all process-local blocking clauses thus far
+# and also with all unit clauses shared thus far (disable with -enum-feed-units=0).
+scripts/run/mallob_local.sh -mono=instances/r3sat_300.cnf -enum=1 -satsolver=k -s2f=$solpath -enum-timelim=10 -enum-limit=100
+```
+
+In the above examples, solutions are written to `${solpath}.#<jobid>.enum.*`, where `<jobid>` is a number that increases with each run of Mallob.
+The models are written in a compressed string representation (one hexadecimal digit for each block of four variables).
+To decompress and de-duplicate them into a single sequence of unique textual models (`v 1 -2 3 4 -5 ... 0`), use the script `scripts/run/decompress_models.sh`. You can apply it to all solution files of the most recent run simultaneously like this:
+
+`scripts/run/decompress_models.sh $solpath.$(ls -t $solpath.#*|grep -oE "#[0-9]+"|head -1).enum.*`
+
+If you only want to know the precise number of models found, you can do `sort -u $solpath.$(ls -t $solpath.#*|grep -oE "#[0-9]+"|head -1).enum.* | wc -l`.
+
+**Caveats:**
+* The number of distinct solutions found is **over-approximated** by Mallob: Duplicate solutions are only accounted for at a process-local level but not at the distributed level. As such, the procedure may produce fewer distinct models than desired when running several processes.
+* Since each solver unit (thread or process) only accumulates and blocks found models at a local level, information on blocked models is only transmitted rather indirectly via shared clauses learned from blocked models. As such, while exhaustion of all models *can* in principle be concluded cooperatively via "UNSAT", expect such a proof search to be inefficient to infeasible.
+* At a programmatic level, only a single model is reported by the distributed SAT task even if many models are enumerated. That said, all of the globally found models are written to files (see above).
+
+### Clause Logging
+
+Use `-clause-log=path/to/log.txt` to write all *successfully shared* clauses to a text file.
+Specifically for unit clauses, `-unit-clause-log=path/to/units.txt` writes a log of all successfully shared units.
+Use `-vcl=1` to log additional information (LBD, IDs as applicable) with each clause.

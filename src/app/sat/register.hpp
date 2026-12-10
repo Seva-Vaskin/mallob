@@ -33,6 +33,9 @@ void register_mallob_app_sat() {
 #if MALLOB_USE_CADICAL
     entry.copyrightInformation += "c Featuring CaDiCaL by Armin Biere, Mathias Fleury, Katalin Fazekas, Florian Pollitt, Tobias Faller, and Nils Froleyks\n";
 #endif
+#if MALLOB_USE_TASSAT
+    entry.copyrightInformation += "c Featuring TaSSAT by Md Solimul Chowdhury, Cayden Codel, and Marijn Heule (based on YalSAT by Armin Biere)\n";
+#endif
 #if MALLOB_USE_MINISAT
     entry.copyrightInformation += "c Featuring Minisat by Niklas Een and Niklas Sörensson\n";
 #endif
@@ -68,6 +71,13 @@ void register_mallob_app_sat() {
                 "and on-the-fly checking at the same time.\n"
             });
         }
+        if (params.onTheFlyChecking() && !params.onTheFlyCheckIncremental() && params.onTheFlyCheckModel()) {
+            vec.push_back({
+                &params.onTheFlyCheckModel,
+                "[ERROR] Checking models is currently unsupported for the non-incremental, "
+                "CakeML-based implementation of real-time checking (-otfci=0).\n"
+            });
+        }
 
         return vec.empty(); // all good?
     };
@@ -90,7 +100,7 @@ void register_mallob_app_sat() {
             if (!IncrementalTrustedParserStore::map.count(desc.getId()))
                 IncrementalTrustedParserStore::map[desc.getId()] = reader.getTrustedParser();
         }
-        if (params.palRup())
+        if (params.palRup() && !files.empty()) // could be empty if started from preprocessing actor
             StaticStore<std::string>::insert("cnf-#" + std::to_string(desc.getId()), files[0]);
         return res;
     };

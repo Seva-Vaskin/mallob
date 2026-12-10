@@ -20,7 +20,6 @@
 #include "util/tsl/robin_set.h"                     // for robin_set
 
 class ClauseLogger;
-class DeterministicClauseSynchronizer;
 class GenericClauseFilter;
 class GenericClauseStore;
 class GenericExportManager;
@@ -92,13 +91,13 @@ protected:
 	int _internal_epoch = 0;
 	tsl::robin_set<int> _digested_epochs;
 
-	std::unique_ptr<DeterministicClauseSynchronizer> _det_sync;
 	int _global_solver_id_with_result {-1};
 
 	std::unique_ptr<ClauseIdAlignment> _id_alignment;
 	bool _sharing_op_ongoing {false};
 
 	std::unique_ptr<ClauseLogger> _clause_logger;
+	std::unique_ptr<ClauseLogger> _unit_clause_logger;
 
 	std::vector<int> _groundtruth_model;
 
@@ -121,9 +120,9 @@ public:
 	void collectGarbageInFilter();
 
 	void setWinningSolverId(int globalId);
-	bool syncDeterministicSolvingAndCheckForWinningSolver();
 
 	SharingStatistics getStatistics();
+	std::unique_ptr<ClauseLogger>& getUnitClauseLogger() {return _unit_clause_logger;}
 
 	void setImportedRevision(int revision) {_imported_revision = std::max(_imported_revision, revision);}
 	void stopClauseImport(int solverId);
@@ -145,11 +144,13 @@ public:
 		return _sharing_op_ongoing;
 	}
 
+	void finalize();
+
 private:
 
 	void applyFilterToBuffer(std::vector<int>& clauseBuf, std::vector<int>* filter);
 
-	void onProduceClause(int solverId, int solverRevision, const Mallob::Clause& clause, const std::vector<int>& condLits, bool recursiveCall = false);
+	void onProduceClause(int solverId, int solverRevision, const Mallob::Clause& clause, const std::vector<int>& condLits);
 
 	ExtLearnedClauseCallback getCallback() {
 		return [this](const Mallob::Clause& c, int solverId, int solverRevision, const std::vector<int>& condLits) {

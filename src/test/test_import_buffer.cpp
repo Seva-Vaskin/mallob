@@ -52,6 +52,7 @@ void testImport() {
     SolverSetup setup;
     setup.strictMaxLitsPerClause = 20;
 	setup.strictLbdLimit = 20;
+	setup.freeMaxLitsPerClause = 1; // as set by default via -fcll
 	setup.clauseBaseBufferSize = 1500;
 	setup.anticipatedLitsToImportPerCycle = 200'000;
 	setup.solverRevision = 0;
@@ -72,7 +73,7 @@ void testImport() {
     // Write sorted clauses into flat buffer
     // and filter the (pretended) self-produced clauses
     // for each solver
-    BufferBuilder builder(setup.anticipatedLitsToImportPerCycle, setup.strictMaxLitsPerClause, false);
+    BufferBuilder builder(setup.anticipatedLitsToImportPerCycle, setup.strictMaxLitsPerClause);
     int nbSolvers = 4;
     std::vector<std::vector<bool>> filters(nbSolvers);
     for (auto& clause : clauses) {
@@ -92,7 +93,7 @@ void testImport() {
         std::set<Mallob::Clause> admittedClauses;
         // Verify output of buffer reader with respective filter set
         {
-            BufferReader reader(flatBuffer.data(), flatBuffer.size(), setup.strictMaxLitsPerClause, false);
+            BufferReader reader(flatBuffer.data(), flatBuffer.size(), setup.strictMaxLitsPerClause);
             reader.setFilterBitset(filters[solverId]);
             auto clause = reader.getNextIncomingClause();
             while (clause.begin != nullptr) {
@@ -106,7 +107,7 @@ void testImport() {
         }
         // Import
         {
-            BufferReader reader(flatBuffer.data(), flatBuffer.size(), setup.strictMaxLitsPerClause, false);
+            BufferReader reader(flatBuffer.data(), flatBuffer.size(), setup.strictMaxLitsPerClause);
             reader.setFilterBitset(filters[solverId]);
             importBuffer.performImport(reader);
             LOG(V2_INFO, "import buffer now has size %i\n", importBuffer.size());
@@ -129,16 +130,12 @@ void testImport() {
         {
             auto clause = importBuffer.get(AdaptiveClauseStore::NONUNITS);
             int nbRetrievedNonunits = 0;
-            while (!importBuffer.empty() && clause.begin) {
-                if (clause.begin) {
-                    assert(getProducer(clause, filters.size()) != solverId);
-                    assert(admittedClauses.count(clause));
-                    admittedClauses.erase(clause);
-                    nbRetrievedCls++;
-                    nbRetrievedNonunits++;
-                }
-                //LOG(V2_INFO, "%lu lits remaining; pop result: %s\n", importBuffer.size(),
-                //    clause.begin==nullptr ? "(null)" : clause.toStr().c_str());
+            while (clause.begin) {
+                assert(getProducer(clause, filters.size()) != solverId);
+                assert(admittedClauses.count(clause));
+                admittedClauses.erase(clause);
+                nbRetrievedCls++;
+                nbRetrievedNonunits++;
                 clause = importBuffer.get(AdaptiveClauseStore::NONUNITS);
             }
             LOG(V2_INFO, "Retrieved %i non-units\n", nbRetrievedNonunits);

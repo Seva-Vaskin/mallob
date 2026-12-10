@@ -85,8 +85,6 @@ private:
     void handleRejectionOfDirectedRequest(MessageHandle& handle);
     void handleAnswerToAdoptionOffer(MessageHandle& handle);
     void handleIncomingJobDescription(MessageHandle& handle, bool deployNewRevision);
-    void handleQueryForExplicitVolumeUpdate(MessageHandle& handle);
-    void handleExplicitVolumeUpdate(MessageHandle& handle);
     void handleLeavingChild(MessageHandle& handle);
     void handleJobInterruption(MessageHandle& handle);
     void handleIncrementalJobFinished(MessageHandle& handle);
@@ -95,6 +93,7 @@ private:
     void handleObsoleteJobResult(MessageHandle& handle);
     void handleJobResultFound(MessageHandle& handle);
     void handleJobReleasedFromWaitingForReactivation(MessageHandle& handle);
+    void handleClientDirectiveForJobTreeRoot(MessageHandle& h);
 
     void handleJobAfterArrivedJobDescription(int jobId, int source);
     void leaveJobTree(Job& job, bool notifyParent);
