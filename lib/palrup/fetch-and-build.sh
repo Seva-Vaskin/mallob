@@ -3,8 +3,8 @@
 source ../base-build-functions.sh
 dirname="PalRUP-Check"
 
-branchorcommit="00020f3869fc14c9b2041284808e3f702f3aa16c" # updated 2026-07-08
-fetch_and_extract $dirname CMakeLists.txt https://github.com/rubenGoetz/PalRUP-Check/archive/${branchorcommit}.zip
+branchorcommit="4921fe4d498fcecd44a9daa4b9165dc8aced88fc" # .vg support
+fetch_and_extract $dirname CMakeLists.txt https://github.com/Seva-Vaskin/PalRUP-Check/archive/${branchorcommit}.zip
 
 sed -i 's/-Werror//g' CMakeLists.txt
 
