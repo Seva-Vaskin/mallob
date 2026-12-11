@@ -12,7 +12,7 @@ struct ClientSidePalrupProgram : public app_registry::ClientSideProgram {
 private:
     PalRupSequence _seq;
     int count = 0;
-    const Parameters& _params;
+    const Parameters _params;
     const JobDescription& _desc;
 
 public:
