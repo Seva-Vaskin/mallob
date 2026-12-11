@@ -34,6 +34,7 @@
 #include "util/params.hpp"
 #include "util/sys/fileutils.hpp"
 #include "util/sys/subprocess.hpp"
+#include "palrup/vg.h"
 
 Cadical::Cadical(const SolverSetup& setup)
 	: PortfolioSolverInterface(setup),
@@ -124,6 +125,26 @@ Cadical::Cadical(const SolverSetup& setup)
 			if (_setup.compressProofMode == SolverSetup::NONE) {
 				// No proof compression.
 				okay = solver->trace_proof((proofFileString + "~").c_str()); assert(okay);
+			} else if (_setup.compressProofMode == SolverSetup::VASKIN_GOETZ) {
+				if (!_setup.usePalRupFormat) {
+					LOGGER(_logger, V0_CRIT, "[ERROR] .vg proof compression needs the PalRUP format\n");
+					abort();
+				}
+				proofFileString += ".vg";
+				vgWriter = vg_writer_create((proofFileString + "~").c_str(), setup.numVars,
+					setup.numOriginalClauses, setup.maxNumSolvers);
+				if (!vgWriter) abort();
+				solver->trace_palrup_proof_internally(
+					[&](unsigned long id, const int* lits, int nbLits, const unsigned long* hints, int nbHints, int) {
+						if (!vg_writer_add(vgWriter, id, lits, nbLits, hints, nbHints)) abort();
+					},
+					[&](unsigned long id, const int* lits, int nbLits, const uint8_t*, int) {
+						if (!vg_writer_import(vgWriter, id, lits, nbLits)) abort();
+					},
+					[&](const unsigned long* ids, int nbIds) {
+						if (!vg_writer_delete(vgWriter, ids, nbIds)) abort();
+					}
+				);
 			} else {
 				// Proof compression.
 				// - Create pipe from solver to compressor
@@ -337,8 +358,12 @@ void Cadical::cleanUp() {
 	if (_setup.certifiedUnsat) {
 		LOGGER(_logger, V4_VVER, "Closing proof output asynchronously\n");
 		solver->close_proof_asynchronously ();
+		if (vgWriter) {
+			if (!vg_writer_close(vgWriter)) abort();
+			vgWriter = nullptr;
+		}
 		if (compressorPid > 0) Process::waitForChildToExit(compressorPid);
-		if (_setup.compressProofMode != SolverSetup::NONE) {
+		if (_setup.compressProofMode == SolverSetup::XZ) {
 			LOGGER(_logger, V5_DEBG, "Compressor PID %i finished\n", compressorPid);
 			// remove pipe file
 			FileUtils::rm(proofFileString + ".compress");

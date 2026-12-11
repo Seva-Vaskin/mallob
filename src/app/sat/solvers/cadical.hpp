@@ -25,6 +25,8 @@ class LratConnector; // fwd
 struct SolverSetup;
 struct SolverStatistics;
 
+struct vg_writer;
+
 class Cadical : public PortfolioSolverInterface {
 
 private:
@@ -42,6 +44,7 @@ private:
 	std::string proofFileString;
 	std::string profileFileString;
 	pid_t compressorPid {-1};
+	vg_writer* vgWriter {nullptr};
 
 	std::unique_ptr<OptimizingPropagator> optimizer;
 
